@@ -190,6 +190,12 @@ apps with the old URL built in need new builds. Then delete
 - **Negative caching.** A lookup of a name before its record existed is
   cached as "no such name" for the zone's SOA minimum, often 30 minutes.
   Create the records before you try the names, or flush the client's cache.
+- **DNS-rebinding protection.** Some routers and filtering resolvers
+  (Pi-hole, OPNsense Unbound, NextDNS and others) drop public answers that
+  point at private or CGNAT addresses, so the names don't resolve on that
+  network even though `dig @1.1.1.1` works. Allow `100.64.0.0/10` (and
+  `fd7a:115c:a1e0::/48`) for your domain in the rebinding settings, or use
+  Tailscale's DNS on the device.
 - **Rate limits.** Test with staging. Each wipe of the `caddy-data` volume
   orders new certificates, and Let's Encrypt allows 5 duplicates a week.
 - **Buffered streams.** Without `flush_interval -1`, SSE and other long
@@ -206,6 +212,23 @@ apps with the old URL built in need new builds. Then delete
   over plain HTTP, around Caddy. Bind them to `127.0.0.1`.
 - **Boot order.** If Caddy starts before tailscaled has its addresses, the
   bind fails; Docker restarts it until it works.
+
+## Troubleshooting
+
+Test one hop at a time, from the inside out:
+
+1. **The service**, on the host: `curl -sS http://127.0.0.1:3000/`. If this
+   fails, the problem isn't the proxy.
+2. **Caddy, bypassing DNS**, from a tailnet device:
+   `curl -sS --resolve grafana.internal.example.com:443:100.x.y.z https://grafana.internal.example.com/`.
+   A 502 means Caddy can't reach the service (wrong port, or the service
+   isn't on `127.0.0.1`); a 404 "No service at" means the site block is
+   missing or Caddy wasn't reloaded.
+3. **DNS**, on the same device: `dig +short grafana.internal.example.com`,
+   then the same against `@1.1.1.1`. Public answers but no local answer
+   points at the resolver (rebinding protection, negative caching).
+4. **The browser.** Try a private window to rule out cached redirects and
+   HSTS from an earlier setup.
 
 ## Verify
 
@@ -241,7 +264,23 @@ On the host: `docker compose logs --tail 50 caddy`, and
 - **The tailnet is the only access control.** Caddy adds no login: anyone on
   the tailnet who can reach the host on 443 reaches every service. Limit
   that with [Tailscale ACLs/grants](https://tailscale.com/kb/1018/acls), and
-  keep each service's own authentication on.
+  keep each service's own authentication on. For example, to let only your
+  own devices reach the edge host's HTTPS while servers on the tailnet keep
+  everything else:
+
+  ```jsonc
+  "hosts": { "edge": "100.x.y.z", "laptop": "100.a.b.c", "phone": "100.d.e.f", "server": "100.g.h.i" },
+  "acls": [
+    { "action": "accept", "src": ["laptop", "phone"], "dst": ["*:*"] },
+    { "action": "accept", "src": ["edge"], "dst": ["*:*"] },
+    // Servers: everything except the edge's 443 (and any `tailscale serve` ports on it)
+    { "action": "accept", "src": ["server"], "dst": ["laptop:*", "phone:*", "server:*", "edge:1-442", "edge:444-65535"] }
+  ]
+  ```
+
+  ACLs are allow-lists, so writing them replaces the default allow-all:
+  list everything that should still work. Add `tests` to the policy to
+  check it before saving.
 - The Cloudflare token can change every record in its zone. It lives in
   `.env` and in the container's environment.
 - The admin API is a unix socket inside the data volume, not a TCP port.
