@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Tailnet services</title>
+<!-- The list comes from tools.json (edit that, or use add-service.sh); the dots from
+     status.json, written every minute by status.py (tailnet-edge-status.timer). -->
+<style>
+  :root {
+    --bg: #f7f7f5; --card: #ffffff; --text: #1d1d1f; --muted: #6b6b70; --line: #e3e3e0;
+    --link: #0b57d0; --up: #1f9d55; --down: #d93025; --unknown: #a0a0a5;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #141416; --card: #1d1d20; --text: #ececef; --muted: #9a9aa2; --line: #2c2c31;
+      --link: #8ab4f8; --up: #3ecf7a; --down: #ff6b5f; --unknown: #5c5c63;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  }
+  main { max-width: 760px; margin: 0 auto; padding: 40px 20px 60px; }
+  h1 { font-size: 24px; margin: 0 0 4px; font-weight: 650; }
+  .about { color: var(--muted); margin: 0 0 24px; }
+  ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+  li {
+    background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+    padding: 14px 16px; display: grid; grid-template-columns: 14px 1fr; column-gap: 12px;
+  }
+  .dot { width: 10px; height: 10px; border-radius: 50%; margin-top: 7px; background: var(--unknown); }
+  .dot.up { background: var(--up); }
+  .dot.down { background: var(--down); }
+  .name { font-weight: 600; }
+  .desc { color: var(--muted); }
+  .links { margin-top: 4px; font-size: 13.5px; overflow-wrap: anywhere; }
+  .links a { color: var(--link); text-decoration: none; }
+  .links a:hover { text-decoration: underline; }
+  .old { color: var(--muted); }
+  .old a { color: var(--muted); }
+  footer { color: var(--muted); font-size: 13px; margin-top: 20px; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Tailnet services</h1>
+  <p class="about" id="about"></p>
+  <ul id="tools"></ul>
+  <footer id="checked">Status: loading…</footer>
+</main>
+<script>
+"use strict";
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text) e.textContent = text; return e; };
+const link = (href, text) => { const a = el("a", null, text || href.replace(/^https:\/\//, "")); a.href = href; return a; };
+
+async function getJSON(path) {
+  const r = await fetch(path, {cache: "no-store"});
+  if (!r.ok) throw new Error(path + ": " + r.status);
+  return r.json();
+}
+
+async function render() {
+  const data = await getJSON("tools.json");
+  document.title = data.title || "Tailnet services";
+  document.getElementById("title").textContent = document.title;
+  document.getElementById("about").textContent = data.about || "";
+  const list = document.getElementById("tools");
+  list.replaceChildren();
+  if (!data.tools.length) list.append(el("li", "desc", "No services yet: ./add-service.sh NAME PORT [description]"));
+  for (const t of data.tools) {
+    const li = el("li");
+    const dot = el("span", "dot"); dot.id = "dot-" + t.id; dot.title = "unknown";
+    const body = el("div");
+    body.append(el("div", "name", t.name || t.id), el("div", "desc", t.description || ""));
+    const links = el("div", "links");
+    // NAME.<this page's host>, so tools.json needs no domain (and a test port carries over).
+    links.append(link("https://" + t.id + "." + location.host + (t.path || "/")));
+    if (t.old_url) {
+      const old = el("div", "old", "also: ");
+      old.append(link(t.old_url));
+      links.append(old);
+    }
+    body.append(links);
+    li.append(dot, body);
+    list.append(li);
+  }
+}
+
+async function status() {
+  const footer = document.getElementById("checked");
+  try {
+    const s = await getJSON("status.json");
+    const age = Math.round(Date.now() / 1000 - s.checked_at);
+    const stale = age > 180;
+    for (const [id, r] of Object.entries(s.tools)) {
+      const dot = document.getElementById("dot-" + id);
+      if (!dot) continue;
+      dot.className = "dot " + (stale ? "" : (r.up ? "up" : "down"));
+      dot.title = (r.up ? "up" : "down") + (r.detail ? ": " + r.detail : "") + (stale ? " (stale)" : "");
+    }
+    footer.textContent = "Checked " + (age < 90 ? age + " s" : Math.round(age / 60) + " min") + " ago" +
+      (stale ? ": stale, is tailnet-edge-status.timer running?" : "") + ".";
+  } catch (e) {
+    footer.textContent = "Status unavailable (" + e.message + ").";
+  }
+}
+
+render().then(status).catch(e => { document.getElementById("checked").textContent = "Could not load tools.json: " + e.message; });
+setInterval(status, 30000);
+</script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+.env
+caddy/sites.caddy
+caddy/custom/*.caddy
+site/status.json
+site/.status.json.tmp
+compose.override.yaml
+__pycache__/
+site/tools.json

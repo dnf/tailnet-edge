@@ -1,0 +1,10 @@
+# Only for examples/old-name.caddy (README, "Keeping old tailscale serve
+# URLs"): lets Caddy get the ts.net certificate from tailscaled. setup.sh adds
+# this file when caddy/custom/old-name.caddy exists.
+# Trade-off: the socket is tailscaled's full LocalAPI, and Caddy runs as root
+# in the container. Mount the directory, not the socket: tailscaled makes a
+# new socket when it restarts.
+services:
+  caddy:
+    volumes:
+      - /var/run/tailscale:/var/run/tailscale

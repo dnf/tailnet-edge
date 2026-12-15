@@ -1,0 +1,277 @@
+# tailnet-edge
+
+Private HTTPS names for the services on a [Tailscale](https://tailscale.com)
+host: `https://grafana.internal.example.com` instead of
+`http://100.x.y.z:3000`. Real Let's Encrypt certificates, no ports in URLs,
+and still **reachable from the tailnet only**.
+
+One Caddy container, one wildcard certificate, one list of services, and an
+optional directory page with an up/down dot per service.
+
+## How it works
+
+- **DNS:** a public wildcard record `*.internal.example.com` (A and AAAA,
+  *DNS only*) points at the host's tailnet addresses. Anyone can resolve the
+  names, but `100.x.y.z` reaches nothing off the tailnet.
+- **Caddy** (built with `xcaddy` and the `caddy-dns/cloudflare` module) binds
+  the tailnet addresses only, on TCP 443: no :80, no HTTP/3, nothing on
+  `0.0.0.0` or the LAN.
+- **Certificate:** one wildcard `*.internal.example.com` from Let's Encrypt
+  by the DNS-01 challenge: Caddy writes a TXT record through the Cloudflare
+  API, so Let's Encrypt never has to reach the host.
+- **Services** stay on `127.0.0.1`. Each one gets a site block
+  `NAME.internal.example.com` that proxies to its port.
+
+```mermaid
+flowchart LR
+  subgraph req [Request path]
+    B[Browser on a tailnet device] -- "1. DNS: grafana.internal.example.com" --> CF[(Cloudflare DNS)]
+    CF -- "A 100.x.y.z" --> B
+    B -- "2. HTTPS over the tailnet" --> C["Caddy on 100.x.y.z:443"]
+    C -- "http://127.0.0.1:3000" --> S[Service]
+  end
+  subgraph cert [Certificate path]
+    C -. "a. TXT _acme-challenge (API token)" .-> CF
+    LE[Let's Encrypt] -. "b. checks the TXT record" .-> CF
+    LE -. "c. wildcard certificate" .-> C
+  end
+```
+
+## Quick start
+
+On the host (Linux with Docker, the Compose plugin, Tailscale and Python 3):
+
+```sh
+git clone https://github.com/dnf/tailnet-edge && cd tailnet-edge
+cp .env.example .env && chmod 600 .env
+$EDITOR .env                  # DOMAIN and CF_API_TOKEN (step 1)
+./setup.sh                    # staging certificates first (step 4)
+./add-service.sh grafana 3000 "Dashboards"
+```
+
+## Steps
+
+### 1. Cloudflare: a token and the records
+
+The zone (`example.com`) must be on Cloudflare DNS.
+
+- **API token:** My Profile > API Tokens > Create Token > "Edit zone DNS"
+  template, with Zone Resources set to the one zone. Put it in `.env` as
+  `CF_API_TOKEN` (see "Pitfalls" on pasting it).
+- **Records:** in the zone, with the proxy **off** (grey cloud, "DNS only"),
+  TTL 5 min. `tailscale ip -4` and `tailscale ip -6` print the addresses;
+  setup.sh prints the records at the end.
+
+  | Name | Type | Content |
+  |---|---|---|
+  | `*.internal` | A | `100.x.y.z` |
+  | `*.internal` | AAAA | `fd7a:115c:a1e0::…` |
+  | `internal` | A / AAAA | the same (only for the directory page) |
+
+### 2. Build Caddy
+
+The [Dockerfile](Dockerfile) builds Caddy from the official
+`caddy:*-builder-alpine` image with `xcaddy` and
+`github.com/caddy-dns/cloudflare`, onto `caddy:*-alpine`. Both versions are
+pinned there. setup.sh builds it.
+
+### 3. The Caddyfile
+
+[caddy/Caddyfile](caddy/Caddyfile) is generic; everything specific comes from
+`.env` and [site/tools.json](site/tools.json):
+
+- global options: admin API on a unix socket, `default_bind` the tailnet
+  addresses, no redirects (no :80), `acme_dns cloudflare`, h1/h2 only;
+- a `(proxy)` snippet: `reverse_proxy` with `flush_interval -1`;
+- the wildcard site, which holds the certificate and answers unknown names
+  with a 404;
+- the apex site, the directory page;
+- `import sites.caddy`: one site per service, which `render.py` writes from
+  `site/tools.json`;
+- `import custom/*.caddy`: your own hand-written sites (paths, headers,
+  other upstreams). They use the wildcard certificate too:
+
+  ```caddyfile
+  app.{$DOMAIN} {
+  	handle_path /files/* {
+  		import proxy 127.0.0.1:8081
+  	}
+  	handle {
+  		import proxy 127.0.0.1:8080
+  	}
+  }
+  ```
+
+### 4. Run it
+
+```sh
+./setup.sh           # render, build, validate, start (or reload), install the timer
+./setup.sh --check   # render, build and validate only
+```
+
+setup.sh is idempotent: run it after any change. It checks the
+prerequisites, fills `TAILNET_IPV4`/`TAILNET_IPV6` in `.env` from
+`tailscale ip`, validates the config in a throwaway container, starts Caddy
+with `restart: unless-stopped`, and reloads it through the admin socket.
+
+The first run uses **Let's Encrypt staging** (`ACME_CA` in `.env`): watch
+`docker compose logs -f caddy` until both certificates (`*.DOMAIN` and
+`DOMAIN`) are obtained, then comment out `ACME_CA` and run setup.sh again for
+trusted ones. Keep the `caddy-data` volume: it holds the certificates and the
+ACME account, and Let's Encrypt issues at most 5 identical certificates a
+week.
+
+### 5. The directory page (optional)
+
+`https://internal.example.com` lists every service in `site/tools.json` with
+a link and a dot: green (up), red (down) or grey (no fresh status).
+
+- [site/index.html](site/index.html) renders `tools.json` in the browser.
+- [status.py](status.py) probes each service on `127.0.0.1` (any HTTP answer
+  below 500 is up) and writes `site/status.json`. setup.sh installs a systemd
+  user timer, `tailnet-edge-status.timer`, that runs it every minute. User
+  timers run while you're logged out only with lingering on:
+  `sudo loginctl enable-linger $USER`.
+- Nothing new listens: the probes stay on loopback and the same Caddy serves
+  the files.
+
+Without the page, drop the apex records and the `{$DOMAIN}` site block.
+
+## Adding a service
+
+```sh
+./add-service.sh NAME PORT [description]
+```
+
+It adds (or updates) the entry in `site/tools.json`, renders
+`caddy/sites.caddy`, and reloads Caddy. No DNS change and no new certificate:
+the wildcard covers it. Before you run it:
+
+1. The service listens on `127.0.0.1:PORT`, not `0.0.0.0` (see "Pitfalls").
+2. `NAME` is a DNS label: lowercase letters, digits, `-`.
+3. If it streams (SSE, logs), nothing to do: the proxy doesn't buffer.
+
+Optional fields in `tools.json`: `name` (display name), `path` (where the
+page links to), `probe` (the URL status.py checks, default
+`http://127.0.0.1:PORT/`), `old_url` (shown as "also:"). After editing the
+file by hand, run `./setup.sh`.
+
+## Keeping old `tailscale serve` URLs
+
+URLs like `https://host.tailnet-name.ts.net/` may be baked into things you
+can't change at once. Caddy can serve that name on 443 too, with the
+certificate from tailscaled:
+
+```sh
+tailscale serve --https=443 off
+cp examples/old-name.caddy caddy/custom/   # then edit the name and port
+./setup.sh                                 # adds compose.old-name.yaml
+```
+
+[compose.old-name.yaml](compose.old-name.yaml) mounts `/var/run/tailscale`
+(the directory, so a tailscaled restart doesn't break it). **Trade-off:**
+that socket is tailscaled's full LocalAPI, and the container runs as root:
+anything that takes over Caddy can reconfigure Tailscale on the host. Retire
+the old name when you can.
+
+Retiring it is more than a redirect when the old origin is part of an
+identity: tokens or proofs with the old audience must be issued again,
+passkeys are bound to their RP ID (the old hostname) and stop working, and
+apps with the old URL built in need new builds. Then delete
+`caddy/custom/old-name.caddy` and run setup.sh, which drops the mount.
+
+## Pitfalls
+
+- **A router that intercepts DNS.** Some routers answer every port-53 query
+  themselves, even ones sent to Cloudflare's nameservers, and cache the miss.
+  Caddy's check that the challenge record is visible then never succeeds.
+  The Caddyfile turns it off (`propagation_timeout -1`) and waits a fixed
+  `propagation_delay 30s` instead; Cloudflare has the record within seconds.
+- **Negative caching.** A lookup of a name before its record existed is
+  cached as "no such name" for the zone's SOA minimum, often 30 minutes.
+  Create the records before you try the names, or flush the client's cache.
+- **Rate limits.** Test with staging. Each wipe of the `caddy-data` volume
+  orders new certificates, and Let's Encrypt allows 5 duplicates a week.
+- **Buffered streams.** Without `flush_interval -1`, SSE and other long
+  responses arrive in bursts or at the end. Keep custom sites on `import proxy`.
+- **Cloudflare proxy.** Records must be "DNS only". An orange cloud points
+  the name at Cloudflare, which can't reach a tailnet address.
+- **The token.**
+  - Keep `.env` mode 600 (setup.sh enforces it); never commit it.
+  - Scope the token to DNS Edit on one zone.
+  - A token pasted into a terminal can pick up bracketed-paste markers
+    (`^[[200~`), a CR or quotes, and Cloudflare then refuses it with no clear
+    reason. setup.sh checks for them.
+- **Services bound to `0.0.0.0`.** They stay reachable on the LAN address
+  over plain HTTP, around Caddy. Bind them to `127.0.0.1`.
+- **Boot order.** If Caddy starts before tailscaled has its addresses, the
+  bind fails; Docker restarts it until it works.
+
+## Verify
+
+From another tailnet device:
+
+```sh
+dig +short grafana.internal.example.com              # 100.x.y.z (and the AAAA)
+curl -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://grafana.internal.example.com/
+                                                      # 200 0 (0: certificate verified)
+echo | openssl s_client -connect grafana.internal.example.com:443 \
+  -servername grafana.internal.example.com 2>/dev/null | openssl x509 -noout -subject -issuer -dates
+                                                      # CN *.internal.example.com, Let's Encrypt
+curl -N https://grafana.internal.example.com/stream  # a stream prints as it comes, not at the end
+curl -sS -o /dev/null -w '%{http_code}\n' https://nothing.internal.example.com/   # 404
+```
+
+From the LAN, without Tailscale, the host's LAN address must refuse:
+
+```sh
+curl -m 5 -k https://192.0.2.10/      # the host's LAN IP: connection refused
+curl -m 5 http://192.0.2.10:3000/     # refused too, if the service is on 127.0.0.1
+```
+
+On the host: `docker compose logs --tail 50 caddy`, and
+`docker compose exec caddy caddy list-modules | grep dns`.
+
+## Security notes
+
+- **Public DNS reveals** the names under `*.internal.example.com` that people
+  look up, the host's tailnet addresses, and that you use Tailscale.
+  Certificate Transparency logs show only `*.internal.example.com` and the
+  apex, not the service names: they come from the wildcard.
+- **The tailnet is the only access control.** Caddy adds no login: anyone on
+  the tailnet who can reach the host on 443 reaches every service. Limit
+  that with [Tailscale ACLs/grants](https://tailscale.com/kb/1018/acls), and
+  keep each service's own authentication on.
+- The Cloudflare token can change every record in its zone. It lives in
+  `.env` and in the container's environment.
+- The admin API is a unix socket inside the data volume, not a TCP port.
+
+## Uninstall
+
+```sh
+docker compose down                 # add -v to delete the certificates too
+systemctl --user disable --now tailnet-edge-status.timer
+rm ~/.config/systemd/user/tailnet-edge-status.{service,timer}
+systemctl --user daemon-reload
+```
+
+Then delete the DNS records and the Cloudflare token, and turn `tailscale
+serve` back on for any old URLs you kept.
+
+## Files
+
+| File | What |
+|---|---|
+| `.env.example` | the configuration: copy to `.env` |
+| `setup.sh` | check, render, build, validate, start, install the timer |
+| `add-service.sh` | add a service and reload |
+| `render.py` | `site/tools.json` to `caddy/sites.caddy` |
+| `status.py` | probes for the directory page |
+| `Dockerfile`, `compose.yaml` | Caddy with the Cloudflare DNS module |
+| `caddy/Caddyfile` | the configuration; `caddy/custom/` for your own sites |
+| `site/index.html` | the directory page |
+| `examples/old-name.caddy`, `compose.old-name.yaml` | keeping a ts.net name |
+
+## License
+
+[MIT](LICENSE)

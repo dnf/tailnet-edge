@@ -1,0 +1,57 @@
+# Private HTTPS names for tailnet services (README.md).
+# Caddy binds this host's tailnet addresses only; *.{$DOMAIN} resolves to them
+# in public DNS. One wildcard certificate from Let's Encrypt by DNS-01 through
+# Cloudflare. Values come from .env (via compose.yaml); services from site/tools.json, rendered
+# into sites.caddy by render.py. Hand-written sites go in custom/*.caddy.
+{
+	# Reload: docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile --address unix//data/admin.sock
+	admin unix//data/admin.sock
+	https_port {$HTTPS_PORT}
+	default_bind {$EDGE_BIND}
+	# No :80 listener: DNS-01 doesn't need one. The per-name sites use the
+	# wildcard site's certificate (Caddy 2.10+ does that by itself).
+	auto_https disable_redirects
+	acme_ca {$ACME_CA}
+	acme_dns cloudflare {env.CF_API_TOKEN}
+	# TCP only: no HTTP/3 listener on UDP 443.
+	servers {
+		protocols h1 h2
+	}
+}
+
+(proxy) {
+	reverse_proxy {args[0]} {
+		# Pass streamed responses (SSE, long polls, logs) through as they come.
+		# WebSockets work without it.
+		flush_interval -1
+	}
+}
+
+# The wildcard: holds the certificate and answers names with no service.
+*.{$DOMAIN} {
+	tls {
+		# Don't wait for Caddy's own check that the challenge record is
+		# visible: a router that intercepts port-53 traffic answers (and
+		# caches) that check itself. Cloudflare's nameservers have the
+		# record within seconds; wait a fixed 30 s instead.
+		propagation_timeout -1
+		propagation_delay 30s
+	}
+	respond "No service at {host}" 404
+}
+
+# The directory page: site/index.html renders site/tools.json, with up/down
+# dots from site/status.json (status.py, every minute). The apex needs its own
+# certificate (a wildcard doesn't cover it), also by DNS-01.
+{$DOMAIN} {
+	tls {
+		propagation_timeout -1
+		propagation_delay 30s
+	}
+	root * /srv/site
+	header Cache-Control "no-cache"
+	file_server
+}
+
+import sites.caddy
+import custom/*.caddy

@@ -1,0 +1,11 @@
+# Keep an old `tailscale serve --https=443` URL working on the same host.
+# Copy to caddy/custom/old-name.caddy, replace the name and the port, then run
+# setup.sh (it adds compose.old-name.yaml, which mounts /var/run/tailscale).
+# Turn off `tailscale serve` on 443 first: only one of them can listen there.
+# The certificate comes from tailscaled, not Let's Encrypt.
+your-host.your-tailnet.ts.net {
+	tls {
+		get_certificate tailscale
+	}
+	import proxy 127.0.0.1:8080
+}

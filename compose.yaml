@@ -1,0 +1,32 @@
+# Caddy on this host's tailnet addresses only, port 443, in front of services
+# on 127.0.0.1. Configuration: .env (see .env.example). Start with setup.sh.
+name: tailnet-edge
+services:
+  caddy:
+    build: .
+    image: tailnet-edge-caddy:2.11.9-cloudflare-0.2.4
+    # Host network: the services listen on the host's 127.0.0.1, and Caddy
+    # binds the tailnet addresses (EDGE_BIND), never 0.0.0.0 or the LAN.
+    network_mode: host
+    environment:
+      EDGE_BIND: "${TAILNET_IPV4:?TAILNET_IPV4 is not set: run setup.sh} ${TAILNET_IPV6:+[${TAILNET_IPV6}]}"
+      # Defaults here, not in the Caddyfile: Caddy's {$VAR:default} doesn't
+      # apply to a variable that is set but empty.
+      ACME_CA: "${ACME_CA:-https://acme-v02.api.letsencrypt.org/directory}"
+      HTTPS_PORT: "${HTTPS_PORT:-443}"
+    # DOMAIN and CF_API_TOKEN (the values above win over this file's).
+    env_file: [.env]
+    volumes:
+      # The directory, not single files: an edited file then shows up inside.
+      - ./caddy:/etc/caddy:ro
+      - ./site:/srv/site:ro
+      # Certificates, keys and the ACME account: keep this volume, or the
+      # next start orders new certificates (5 duplicates a week at most).
+      - caddy-data:/data
+      - caddy-config:/config
+    restart: unless-stopped
+    mem_limit: 256m
+    logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+volumes:
+  caddy-data:
+  caddy-config:
