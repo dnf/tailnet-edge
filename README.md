@@ -39,7 +39,8 @@ flowchart LR
 
 ## Quick start
 
-On the host (Linux with Docker, the Compose plugin, Tailscale and Python 3):
+On the host (Linux with Docker, the Compose plugin, Tailscale and Python 3;
+on a Mac without Docker, see [macOS](#macos)):
 
 ```sh
 git clone https://github.com/dnf/tailnet-edge && cd tailnet-edge
@@ -137,6 +138,114 @@ a link and a dot: green (up), red (down) or grey (no fresh status).
 
 Without the page, drop the apex records and the `{$DOMAIN}` site block.
 
+## macOS
+
+The same edge without Linux or Docker: Caddy runs natively under a launchd
+LaunchAgent (your user, no sudo), the Cloudflare token lives in your login
+Keychain, and `setup.sh` detects the OS. Everything else (`.env`, DNS records,
+`add-service.sh`, the directory page, the Caddyfile) is shared with Linux.
+
+**What differs**
+
+| | Linux | macOS |
+|---|---|---|
+| Caddy | Docker container | `bin/caddy`, built by `xcaddy` with the pins in the [Dockerfile](Dockerfile) |
+| Runs as | Docker, `restart: unless-stopped` | LaunchAgent `io.github.dnf.tailnet-edge` (`KeepAlive`) |
+| Cloudflare token | `.env` | Keychain (service `tailnet-edge`); never in a file, argument or output |
+| Status dots | systemd user timer | LaunchAgent `io.github.dnf.tailnet-edge-status`, every 60 s |
+| Port 443 | Caddy binds the tailnet address | see below |
+| State | `caddy-data` volume | `~/.local/state/tailnet-edge` (`EDGE_STATE`) |
+
+**Why not bind 443 directly.** On macOS a non-root process can bind a port
+below 1024 only on the wildcard address (`0.0.0.0`), never on one address.
+This edge never listens on the wildcard, so it can't have 443 without root.
+Two ways around it, chosen by `MAC_MODE` in `.env`:
+
+- `serve` (default, no sudo): Caddy listens on `127.0.0.1:8443` and
+  `tailscale serve --tcp=443 tcp://127.0.0.1:8443` forwards the tailnet's
+  443 to it as raw TCP. Caddy still terminates TLS with its own certificate;
+  Tailscale only moves bytes, and only on the tailnet. URLs have no port.
+- `bind` (no sudo): Caddy listens on the tailnet addresses, port 8443
+  (`HTTPS_PORT`). Nothing else is involved, but every URL carries `:8443`.
+
+A third way needs root and isn't automated: a `pf` redirect from 443 to 8443
+on the tailnet interface, or a root LaunchDaemon running Caddy on 443 (the
+token would then need a root-owned file instead of your Keychain). If you
+want one, install it yourself; the rest of this setup doesn't change.
+
+`tailscale funnel` is never used: setup.sh refuses to continue if Funnel is
+on.
+
+**Steps**
+
+1. Prerequisites. Tailscale signed in (the app or `brew install tailscale`;
+   `tailscale ip -4` must print an address), Python 3 (Xcode command line
+   tools have one), and a Go toolchain with xcaddy for the build:
+
+   ```sh
+   brew install xcaddy        # brings Go; the stock `brew install caddy` has no Cloudflare module
+   ```
+
+2. Clone and configure. Do step 1 of [Steps](#steps) (token, DNS records) as
+   on Linux, then:
+
+   ```sh
+   git clone https://github.com/dnf/tailnet-edge && cd tailnet-edge
+   cp .env.example .env && chmod 600 .env
+   $EDITOR .env                  # DOMAIN only; leave CF_API_TOKEN empty
+   macos/edge.sh store-token     # prompts, hidden; the token goes to the Keychain
+   ```
+
+3. See what setup would do, changing nothing:
+
+   ```sh
+   ./setup.sh --print
+   ```
+
+4. Run it. It renders the sites, builds `bin/caddy` (first time, a few
+   minutes), validates the config, installs and loads the two LaunchAgents and,
+   in `serve` mode, sets up the 443 forward:
+
+   ```sh
+   ./setup.sh          # staging certificates first, as on Linux
+   tail -f ~/.local/state/tailnet-edge/caddy.log | grep -iE 'certificate|error'
+   ```
+
+   Then comment out `ACME_CA` in `.env` and run `./setup.sh` again for trusted
+   certificates (a running Caddy is reloaded, not restarted).
+
+5. Add services with `./add-service.sh grafana 3000 "Dashboards"`: it reloads
+   through `macos/edge.sh reload`.
+
+**Notes**
+
+- LaunchAgents run while you are logged in (a Mac that is logged out, or
+  asleep, serves nothing). For an always-on Mac, enable automatic login or
+  use a Mac that stays logged in, and turn off sleep (`pmset`, Energy
+  settings).
+- Reading the Keychain item should not prompt: the
+  item was created by `security`, which is the one that reads it (if macOS
+  asks, choose Always Allow for `security`).
+- Old `tailscale serve --https=443` URLs: `tailscale serve --https=443 off`
+  first; the TCP forward and a web handler can't share 443. The "Keeping old
+  URLs" section below is Linux-only.
+- Caddy's log (`caddy.log`) isn't rotated by this setup.
+- Rotate the token: `macos/edge.sh store-token`, then
+  `launchctl kickstart -k gui/$(id -u)/io.github.dnf.tailnet-edge`.
+- Update Caddy: change the pins in the Dockerfile, `rm bin/caddy`, run
+  `./setup.sh`.
+
+**Uninstall (macOS)**
+
+```sh
+launchctl bootout gui/$(id -u)/io.github.dnf.tailnet-edge
+launchctl bootout gui/$(id -u)/io.github.dnf.tailnet-edge-status
+rm ~/Library/LaunchAgents/io.github.dnf.tailnet-edge{,-status}.plist
+tailscale serve --tcp=443 off                  # serve mode only
+security delete-generic-password -s tailnet-edge -a cloudflare-api-token
+rm -r ~/.local/state/tailnet-edge              # deletes the certificates
+```
+
 ## Adding a service
 
 ```sh
@@ -156,7 +265,7 @@ page links to), `probe` (the URL status.py checks, default
 `http://127.0.0.1:PORT/`), `old_url` (shown as "also:"). After editing the
 file by hand, run `./setup.sh`.
 
-## Keeping old `tailscale serve` URLs
+## Keeping old `tailscale serve` URLs (Linux)
 
 URLs like `https://host.tailnet-name.ts.net/` may be baked into things you
 can't change at once. Caddy can serve that name on 443 too, with the
@@ -202,7 +311,7 @@ apps with the old URL built in need new builds. Then delete
   responses arrive in bursts or at the end. Keep custom sites on `import proxy`.
 - **Cloudflare proxy.** Records must be "DNS only". An orange cloud points
   the name at Cloudflare, which can't reach a tailnet address.
-- **The token.**
+- **The token.** (On macOS it is in the Keychain, not `.env`.)
   - Keep `.env` mode 600 (setup.sh enforces it); never commit it.
   - Scope the token to DNS Edit on one zone.
   - A token pasted into a terminal can pick up bracketed-paste markers
@@ -211,7 +320,8 @@ apps with the old URL built in need new builds. Then delete
 - **Services bound to `0.0.0.0`.** They stay reachable on the LAN address
   over plain HTTP, around Caddy. Bind them to `127.0.0.1`.
 - **Boot order.** If Caddy starts before tailscaled has its addresses, the
-  bind fails; Docker restarts it until it works.
+  bind fails; Docker (or launchd's `KeepAlive` on macOS) restarts it until it
+  works.
 
 ## Troubleshooting
 
@@ -285,7 +395,7 @@ On the host: `docker compose logs --tail 50 caddy`, and
   `.env` and in the container's environment.
 - The admin API is a unix socket inside the data volume, not a TCP port.
 
-## Uninstall
+## Uninstall (Linux)
 
 ```sh
 docker compose down                 # add -v to delete the certificates too
@@ -302,7 +412,9 @@ serve` back on for any old URLs you kept.
 | File | What |
 |---|---|
 | `.env.example` | the configuration: copy to `.env` |
-| `setup.sh` | check, render, build, validate, start, install the timer |
+| `setup.sh` | check, render, build, validate, start, install the status job (Linux and macOS; `--print` on macOS) |
+| `lib.sh` | helpers shared by the scripts |
+| `macos/edge.sh` | macOS: run, validate and reload native Caddy, store the token in the Keychain |
 | `add-service.sh` | add a service and reload |
 | `render.py` | `site/tools.json` to `caddy/sites.caddy` |
 | `status.py` | probes for the directory page |
