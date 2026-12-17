@@ -3,9 +3,11 @@
 # in public DNS. One wildcard certificate from Let's Encrypt by DNS-01 through
 # Cloudflare. Values come from .env (via compose.yaml); services from site/tools.json, rendered
 # into sites.caddy by render.py. Hand-written sites go in custom/*.caddy.
+# The defaults of ADMIN_ADDR and SITE_DIR are the container's paths; the macOS
+# run (macos/edge.sh) sets both.
 {
-	# Reload: docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile --address unix//data/admin.sock
-	admin unix//data/admin.sock
+	# Reload (Linux): docker compose exec caddy caddy reload --config /etc/caddy/Caddyfile --address unix//data/admin.sock
+	admin {$ADMIN_ADDR:unix//data/admin.sock}
 	https_port {$HTTPS_PORT}
 	default_bind {$EDGE_BIND}
 	# No :80 listener: DNS-01 doesn't need one. The per-name sites use the
@@ -48,7 +50,7 @@
 		propagation_timeout -1
 		propagation_delay 30s
 	}
-	root * /srv/site
+	root * {$SITE_DIR:/srv/site}
 	header Cache-Control "no-cache"
 	file_server
 }
